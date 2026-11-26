@@ -64,7 +64,7 @@ public:
 			return res;
 	}
 
-	std::vector<std::string> string_table();
+	std::vector<std::string> string_table(uint32_t);
 
 	auto tellg()
 	{
@@ -86,18 +86,12 @@ std::string binary_reader::read()
 	return res;
 }
 
-std::vector<std::string> binary_reader::string_table()
+std::vector<std::string> binary_reader::string_table(uint32_t count)
 {
 	std::vector<std::string> res;
-	size_t string_offset = read<uint64_t>();
-	auto pos = in.tellg();
-
-	in.seekg(string_offset);
-	auto count = read<uint32_t>();
 	res.reserve(count);
 	for (size_t i = 0; i < count; ++i)
 		res.emplace_back(read<std::string>());
-	in.seekg(pos);
 	return res;
 }
 
@@ -219,135 +213,153 @@ std::unordered_set<uint64_t> owned_appids(std::filesystem::path localconfig)
 
 std::vector<wivrn::steam::application> read_appinfo(std::filesystem::path root, std::unordered_set<uint64_t> const & appids)
 {
-	binary_reader in{std::ifstream{root / "appcache/appinfo.vdf"}};
-
-	uint32_t magic = in.read<uint32_t>();
-	if ((magic & 0xff'ff'ff'00) != 0x07'56'44'00)
-		throw std::runtime_error{"Wrong magic number"};
-
-	auto universe = in.read<uint32_t>();
-
-	int version = magic & 0xff;
-
-	std::vector<std::string> string_table;
-	std::vector<std::string> * string_table_ptr = nullptr;
-	if (version >= 41)
-	{
-		string_table = in.string_table();
-		string_table_ptr = &string_table;
-	}
 	std::vector<wivrn::steam::application> res;
+	char filename[] = "appcache/appinfo/appinfo_XX.vdf";
+	
+	for(int file_index=0; file_index<256; file_index++) {
+		sprintf(filename+sizeof("appcache/appinfo/appinfo_")-1, "%02x", file_index); // TODO: Check safety and standards compliance
+		filename[sizeof("appcache/appinfo/appinfo_")+1] = '.'; // Get rid of the null
+		binary_reader in{std::ifstream{root / filename}};
 
-	enum section
-	{
-		common,
-		other,
-	};
-	struct V
-	{
-		std::vector<enum section> section;
-		wivrn::steam::application current{};
-		std::string clienticon;
-		std::string linuxclienticon;
-		bool VR = false;
+		uint32_t magic = in.read<uint32_t>();
+		if ((magic & 0xff'ff'ff'00) != 0x07'56'44'00)
+			throw std::runtime_error{"Wrong magic number"};
 
-		void clear()
+		auto universe = in.read<uint32_t>();
+
+		int version = magic & 0xff;
+		
+		// Read fields, TODO: Remove what we don't need and seek instead of using these to forward stream
+		uint32_t shard_index = in.read<uint32_t>();
+		uint32_t shard_count = in.read<uint32_t>();
+		uint32_t app_count = in.read<uint32_t>();
+		uint32_t index_size = in.read<uint32_t>();
+		uint32_t string_count = in.read<uint32_t>();
+		uint32_t string_table_size = in.read<uint32_t>();
+		uint32_t data_size = in.read<uint32_t>();
+		uint32_t index_crc = in.read<uint32_t>();
+		uint32_t header_crc = in.read<uint32_t>();
+		
+		auto index_pos = in.tellg();
+		
+		std::vector<std::string> string_table;
+		std::vector<std::string> * string_table_ptr = nullptr;
+		in.seekg(index_pos+index_size);
+		string_table = in.string_table(string_count);
+		string_table_ptr = &string_table;
+		auto data_pos = in.tellg();
+
+		enum section
 		{
-			section.clear();
-			current.icon.clear();
-			current.name.clear();
-			current.url.clear();
-			clienticon.clear();
-			linuxclienticon.clear();
-			VR = false;
-			section.push_back(section::other);
-		}
-
-		void begin_dict(const std::string & key)
+			common,
+			other,
+		};
+		struct V
 		{
-			if (key == "common")
-				section.push_back(section::common);
-			else
+			std::vector<enum section> section;
+			wivrn::steam::application current{};
+			std::string clienticon;
+			std::string linuxclienticon;
+			bool VR = false;
+
+			void clear()
+			{
+				section.clear();
+				current.icon.clear();
+				current.name.clear();
+				current.url.clear();
+				clienticon.clear();
+				linuxclienticon.clear();
+				VR = false;
 				section.push_back(section::other);
-		}
-		void end_dict()
-		{
-			section.pop_back();
-		}
-		void on_string(const std::string & key, std::string && val)
-		{
-			switch (section.back())
-			{
-				case common:
-					if (strcasecmp(key.c_str(), "clienticon") == 0)
-						clienticon = std::move(val);
-					else if (strcasecmp(key.c_str(), "linuxclienticon") == 0)
-						linuxclienticon = std::move(val);
-					else if (strcasecmp(key.c_str(), "name") == 0)
-						current.name[""] = std::move(val);
-					break;
-				case other:
-					break;
 			}
-		}
-		void on_uint32_t(const std::string & key, uint32_t val)
-		{
-			switch (section.back())
+
+			void begin_dict(const std::string & key)
 			{
-				case common:
-					if (key == "openvrsupport")
-						VR = val;
-					break;
-				case other:
-					break;
+				if (key == "common")
+					section.push_back(section::common);
+				else
+					section.push_back(section::other);
 			}
-		}
-	} v;
-
-	while (true)
-	{
-		// See https://github.com/SteamDatabase/SteamAppInfo/blob/master/README.md#app-entry-repeated
-		auto app_id = in.read<uint32_t>();
-		if (app_id == 0)
-			break;
-
-		size_t size_data = in.read<uint32_t>();
-		size_t pos = in.tellg();
-		in.discard(
-		        4    // info_state
-		        + 4  // last_updated
-		        + 8  // pics_token
-		        + 20 // SHA1 of the app info
-		        + 4  // change number
-		        + 20 // SHA1 of the bin data
-		        + 4  // checksum
-		        + 1  // type
-		);
-		if (appids.contains(app_id))
-		{
-			try
+			void end_dict()
 			{
-				v.clear();
-				read_dict(in, v, string_table_ptr);
-				if (v.VR)
+				section.pop_back();
+			}
+			void on_string(const std::string & key, std::string && val)
+			{
+				switch (section.back())
 				{
-					auto & item = res.emplace_back(std::move(v.current));
-					item.appid = app_id;
-					item.url = std::format("steam://launch/{}/VR", app_id);
-
-					if (auto icon_path = root / "steam/games" / (v.clienticon + ".ico"); std::filesystem::exists(icon_path))
-						item.icon = icon_path;
-
-					else if (auto icon_path = root / "steam/games" / (v.linuxclienticon + ".zip"); std::filesystem::exists(icon_path))
-						item.icon = icon_path;
+					case common:
+						if (strcasecmp(key.c_str(), "clienticon") == 0)
+							clienticon = std::move(val);
+						else if (strcasecmp(key.c_str(), "linuxclienticon") == 0)
+							linuxclienticon = std::move(val);
+						else if (strcasecmp(key.c_str(), "name") == 0)
+							current.name[""] = std::move(val);
+						break;
+					case other:
+						break;
 				}
 			}
-			catch (...)
+			void on_uint32_t(const std::string & key, uint32_t val)
 			{
-				// Ignore errors
+				switch (section.back())
+				{
+					case common:
+						if (key == "openvrsupport")
+							VR = val;
+						break;
+					case other:
+						break;
+				}
 			}
+		} v;
+
+		in.seekg(index_pos);
+		size_t i = 0;
+		while (true)
+		{
+			if(i >= app_count) {
+				break;
+			}
+			auto app_id = in.read<uint32_t>();
+			if (app_id == 0)
+				break;
+
+			size_t data_offset = in.read<uint32_t>();
+			size_t data_size = in.read<uint32_t>();
+			size_t remaining_info_entry_size = in.read<uint32_t>();
+			in.discard(remaining_info_entry_size);
+			
+			size_t next_info_pos = in.tellg();
+			in.seekg(data_pos+20+data_offset);
+			if (appids.contains(app_id))
+			{
+				try
+				{
+					v.clear();
+					read_dict(in, v, string_table_ptr);
+					if (v.VR)
+					{
+						auto & item = res.emplace_back(std::move(v.current));
+						item.appid = app_id;
+						item.url = std::format("steam://launch/{}/VR", app_id);
+
+						if (auto icon_path = root / "steam/games" / (v.clienticon + ".ico"); std::filesystem::exists(icon_path))
+							item.icon = icon_path;
+
+						else if (auto icon_path = root / "steam/games" / (v.linuxclienticon + ".zip"); std::filesystem::exists(icon_path))
+							item.icon = icon_path;
+					}
+				}
+				catch (...)
+				{
+					// Ignore errors
+				}
+			}
+			in.seekg(next_info_pos);
+			i++;
 		}
-		in.seekg(pos + size_data);
 	}
 	return res;
 }
